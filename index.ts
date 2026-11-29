@@ -1150,6 +1150,32 @@ export function checkCollection(name: string): Promise<boolean> {
 	});
 }
 
+/**
+ * Collections to search, in order. Defaults to the extension's own
+ * "pi-memory" collection; PI_MEMORY_QMD_COLLECTIONS (comma-separated) widens
+ * search to additional user-managed collections (e.g. an Obsidian vault or
+ * per-project doc collections created via `qmd collection create`). Writes
+ * always go to the "pi-memory" collection regardless of this setting.
+ */
+export function getConfiguredCollections(env: NodeJS.ProcessEnv = process.env): string[] {
+	const seen = new Set<string>();
+	const raw = env.PI_MEMORY_QMD_COLLECTIONS;
+	if (typeof raw === "string") {
+		for (const part of raw.split(",")) {
+			const name = part.trim();
+			if (name) seen.add(name);
+		}
+	}
+	return seen.size > 0 ? [...seen] : ["pi-memory"];
+}
+
+/** True when at least one configured collection exists. */
+export async function checkAnyConfiguredCollection(): Promise<boolean> {
+	const collections = getConfiguredCollections();
+	const results = await Promise.all(collections.map((name) => checkCollection(name)));
+	return results.some(Boolean);
+}
+
 // `qmd embed` is incremental: it only embeds new/changed chunks and no-ops in
 // well under a second when everything is current. The first run ever may
 // download the embedding model, hence the generous timeout.
@@ -1228,7 +1254,7 @@ export async function searchRelevantMemories(prompt: string): Promise<string> {
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const hasCollection = await checkCollection("pi-memory");
+		const hasCollection = await checkAnyConfiguredCollection();
 		if (!hasCollection) return "";
 
 		const results = await Promise.race([
@@ -1320,7 +1346,8 @@ export function runQmdSearch(
 	timeoutOverrideMs?: number,
 ): Promise<{ results: QmdSearchResult[]; stderr: string }> {
 	const subcommand = mode === "keyword" ? "search" : mode === "semantic" ? "vsearch" : "query";
-	const args = [subcommand, "--json", "-c", "pi-memory", "-n", String(limit), query];
+	const collections = getConfiguredCollections();
+	const args = [subcommand, "--json", ...collections.flatMap((c) => ["-c", c]), "-n", String(limit), query];
 	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
 
 	return new Promise((resolve, reject) => {
