@@ -1150,6 +1150,35 @@ export function checkCollection(name: string): Promise<boolean> {
 	});
 }
 
+/**
+ * Collections to search, in order. Defaults to the extension's own
+ * "pi-memory" collection; PI_MEMORY_QMD_COLLECTIONS (comma-separated) widens
+ * search to additional user-managed collections (e.g. an Obsidian vault or
+ * per-project doc collections created via `qmd collection create`). Writes
+ * always go to the "pi-memory" collection regardless of this setting.
+ * Collection-existence gates (session start, memory_search, memory_status)
+ * iterate this list too; only the extension-owned "pi-memory" collection is
+ * ever auto-created — user-managed collections must exist beforehand.
+ */
+export function getConfiguredCollections(env: NodeJS.ProcessEnv = process.env): string[] {
+	const seen = new Set<string>();
+	const raw = env.PI_MEMORY_QMD_COLLECTIONS;
+	if (typeof raw === "string") {
+		for (const part of raw.split(",")) {
+			const name = part.trim();
+			if (name) seen.add(name);
+		}
+	}
+	return seen.size > 0 ? [...seen] : ["pi-memory"];
+}
+
+/** True when at least one configured collection exists. */
+export async function checkAnyConfiguredCollection(): Promise<boolean> {
+	const collections = getConfiguredCollections();
+	const results = await Promise.all(collections.map((name) => checkCollection(name)));
+	return results.some(Boolean);
+}
+
 // `qmd embed` is incremental: it only embeds new/changed chunks and no-ops in
 // well under a second when everything is current. The first run ever may
 // download the embedding model, hence the generous timeout.
@@ -1228,7 +1257,7 @@ export async function searchRelevantMemories(prompt: string): Promise<string> {
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const hasCollection = await checkCollection("pi-memory");
+		const hasCollection = await checkAnyConfiguredCollection();
 		if (!hasCollection) return "";
 
 		const results = await Promise.race([
@@ -1320,7 +1349,8 @@ export function runQmdSearch(
 	timeoutOverrideMs?: number,
 ): Promise<{ results: QmdSearchResult[]; stderr: string }> {
 	const subcommand = mode === "keyword" ? "search" : mode === "semantic" ? "vsearch" : "query";
-	const args = [subcommand, "--json", "-c", "pi-memory", "-n", String(limit), query];
+	const collections = getConfiguredCollections();
+	const args = [subcommand, "--json", ...collections.flatMap((c) => ["-c", c]), "-n", String(limit), query];
 	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
 
 	return new Promise((resolve, reject) => {
@@ -1486,7 +1516,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const hasCollection = await checkCollection("pi-memory");
+		const hasCollection = await checkAnyConfiguredCollection();
 		if (!hasCollection) {
 			await setupQmdCollection();
 		}
@@ -2307,11 +2337,11 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			let hasCollection = await checkCollection("pi-memory");
+			let hasCollection = await checkAnyConfiguredCollection();
 			if (!hasCollection) {
 				const created = await setupQmdCollection();
 				if (created) {
-					hasCollection = true;
+					hasCollection = await checkAnyConfiguredCollection();
 				}
 			}
 			if (!hasCollection) {
@@ -2319,7 +2349,9 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: "Could not set up qmd pi-memory collection. Check that qmd is working and the memory directory exists.",
+							text:
+								`Could not set up any configured qmd collection (${getConfiguredCollections().join(", ")}). ` +
+								"Check that qmd is working and the memory directory exists.",
 						},
 					],
 					isError: true,
@@ -2407,7 +2439,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Memory Status",
 		description:
 			"Report the health of the memory system: where files live, what's stored, " +
-			"whether qmd search is available, whether the pi-memory collection exists, " +
+			"whether qmd search is available, whether each configured qmd collection exists, " +
 			"whether embeddings are ready, and the active configuration. " +
 			"Use this when search behaves unexpectedly or to confirm setup.",
 		parameters: Type.Object({}),
@@ -2416,11 +2448,16 @@ export default function (pi: ExtensionAPI) {
 			const inv = getMemoryInventory();
 
 			const qmdOk = qmdAvailable || (await detectQmd());
-			let collectionOk = false;
+			const collectionStatus: { name: string; exists: boolean }[] = [];
+			let anyCollection = false;
 			let embeddings: "ready" | "missing" | "unknown" | "n/a" = "n/a";
 			if (qmdOk) {
-				collectionOk = await checkCollection("pi-memory");
-				embeddings = collectionOk ? await probeEmbeddings() : "n/a";
+				for (const name of getConfiguredCollections()) {
+					const exists = await checkCollection(name);
+					collectionStatus.push({ name, exists });
+					if (exists) anyCollection = true;
+				}
+				embeddings = anyCollection ? await probeEmbeddings() : "n/a";
 			}
 
 			const mark = (ok: boolean) => (ok ? "✓" : "✗");
@@ -2437,8 +2474,10 @@ export default function (pi: ExtensionAPI) {
 			];
 
 			if (qmdOk) {
-				lines.push(`- Collection \`pi-memory\`: ${mark(collectionOk)}`);
-				if (collectionOk) {
+				for (const { name, exists } of collectionStatus) {
+					lines.push(`- Collection \`${name}\`: ${mark(exists)}`);
+				}
+				if (anyCollection) {
 					const embMark = embeddings === "ready" ? "✓" : embeddings === "missing" ? "⚠" : "?";
 					lines.push(`- Embeddings (semantic/deep): ${embMark} ${embeddings}`);
 					if (embeddings === "missing") {
@@ -2454,7 +2493,10 @@ export default function (pi: ExtensionAPI) {
 						);
 					}
 				} else {
-					lines.push("  - Run a `memory_search` (auto-creates it) or `qmd collection add` manually.");
+					lines.push(
+						"  - No configured collection exists. `memory_search` auto-creates `pi-memory`;" +
+							" for user-managed collections run `qmd collection add <dir> --name <name>` manually.",
+					);
 				}
 			} else {
 				lines.push("", qmdInstallInstructions());
@@ -2479,7 +2521,8 @@ export default function (pi: ExtensionAPI) {
 				details: {
 					...inv,
 					qmd: qmdOk,
-					collection: collectionOk,
+					collection: anyCollection,
+					collections: collectionStatus,
 					embeddings,
 					snapshotMode: getSnapshotMode(),
 					qmdUpdateMode: getQmdUpdateMode(),

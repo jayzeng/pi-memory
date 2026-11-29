@@ -31,6 +31,7 @@ import {
 	ensureDirs,
 	ensureQmdEmbed,
 	forgetBlocks,
+	getConfiguredCollections,
 	getEmbedProbeTimeoutMs,
 	getExitSummaryReasoningEffort,
 	getExitSummaryTimeoutMs,
@@ -1251,6 +1252,65 @@ describe("runQmdSearch qmd diagnostics", () => {
 		expect(env.FORCE_COLOR).toBeUndefined();
 		expect(env.NO_COLOR).toBe("1");
 		expect(env.PATH).toBe("bin");
+	});
+});
+
+describe("getConfiguredCollections", () => {
+	test("defaults to the pi-memory collection when unset", () => {
+		expect(getConfiguredCollections({})).toEqual(["pi-memory"]);
+	});
+
+	test("trims, drops empties, and dedupes comma-separated names", () => {
+		expect(
+			getConfiguredCollections({ PI_MEMORY_QMD_COLLECTIONS: " pi-memory , obsidian ,, notes ,pi-memory " }),
+		).toEqual(["pi-memory", "obsidian", "notes"]);
+	});
+
+	test("falls back to the default when the variable is blank or separators only", () => {
+		expect(getConfiguredCollections({ PI_MEMORY_QMD_COLLECTIONS: "" })).toEqual(["pi-memory"]);
+		expect(getConfiguredCollections({ PI_MEMORY_QMD_COLLECTIONS: " , ,, " })).toEqual(["pi-memory"]);
+	});
+});
+
+describe("runQmdSearch collection args", () => {
+	afterEach(() => {
+		_resetExecFileForTest();
+		delete process.env.PI_MEMORY_QMD_COLLECTIONS;
+	});
+
+	test("passes a single -c pi-memory by default", async () => {
+		let observedArgs: string[] = [];
+		_setExecFileForTest(((_file: string, args: string[], _opts: any, cb: any) => {
+			observedArgs = args;
+			cb(null, "[]", "");
+		}) as any);
+
+		await runQmdSearch("keyword", "query", 5);
+		expect(observedArgs).toEqual(["search", "--json", "-c", "pi-memory", "-n", "5", "query"]);
+	});
+
+	test("passes one -c flag per configured collection", async () => {
+		process.env.PI_MEMORY_QMD_COLLECTIONS = "pi-memory,obsidian,notes";
+		let observedArgs: string[] = [];
+		_setExecFileForTest(((_file: string, args: string[], _opts: any, cb: any) => {
+			observedArgs = args;
+			cb(null, "[]", "");
+		}) as any);
+
+		await runQmdSearch("semantic", "query", 5);
+		expect(observedArgs).toEqual([
+			"vsearch",
+			"--json",
+			"-c",
+			"pi-memory",
+			"-c",
+			"obsidian",
+			"-c",
+			"notes",
+			"-n",
+			"5",
+			"query",
+		]);
 	});
 });
 
