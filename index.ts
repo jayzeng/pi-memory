@@ -1587,7 +1587,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// --- Inject memory context before every agent turn ---
-	pi.on("before_agent_start", async (event, _ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		const mode = getSnapshotMode();
 
 		let memoryContext: string;
@@ -1650,6 +1650,35 @@ export default function (pi: ExtensionAPI) {
 			// conversation. Dedupe keeps repeated turns from stacking copies.
 			const block = headerLines.join("\n").replace(/^\s+/, "");
 			if (block === lastInjectedMemoryBlock) return undefined;
+			// A resumed session starts with fresh module state, so the byte check above
+			// cannot see a block injected before the reload: every resumed turn would append
+			// another copy (~3.6k tokens for a 13 kB block). Pi documents this pattern for
+			// extensions - scan the session entries for your customType and reconstruct state
+			// (see CustomEntry in core/session-manager.d.ts) - so check the active branch too.
+			type InjectedEntry = { type?: string; customType?: string; content?: unknown };
+			const entryText = (content: unknown): string => {
+				if (typeof content === "string") return content;
+				if (!Array.isArray(content)) return String(content ?? "");
+				let text = "";
+				for (const part of content) {
+					if (typeof part === "string") text += part;
+					else if (part && typeof part === "object") text += (part as { text?: string }).text ?? "";
+				}
+				return text;
+			};
+			const branch =
+				(
+					ctx as {
+						sessionManager?: { getBranch?: () => InjectedEntry[] };
+					}
+				).sessionManager?.getBranch?.() ?? [];
+			for (const entry of branch) {
+				if (entry.type !== "custom_message" || entry.customType !== "memory-context") continue;
+				if (entryText(entry.content) === block) {
+					lastInjectedMemoryBlock = block;
+					return undefined;
+				}
+			}
 			lastInjectedMemoryBlock = block;
 			return {
 				message: { customType: "memory-context", content: block, display: false },

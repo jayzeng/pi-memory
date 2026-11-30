@@ -160,8 +160,10 @@ cache-busting trade-off. Two measurements of the same mechanism, both on pi 0.4.
 with the block in the head of a ~17k-character prompt a memory-change turn re-prefilled
 11 214 tokens and kept none, versus 256 re-prefilled and 10 904 kept with `tail`; on current
 `main` (head ~9.8k characters) the same pair is 5314 versus 261 — smaller absolute numbers only
-because less text sits in front of the block. Tail blocks are deduped by exact bytes and re-armed
-after compaction, when the summary replaces the transcript.
+because less text sits in front of the block. Tail blocks are deduped by exact bytes — a resumed
+session finds the block among its own transcript entries instead of re-appending it — and re-armed
+after compaction, when the summary replaces the transcript. Each genuine change still leaves one
+copy in history, so `tail` turns a full re-prefill into one extra block per change rather than zero cost.
 
 
 Use `#tags` and `[[wiki-links]]` in memory content to improve searchability:
