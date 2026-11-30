@@ -1431,6 +1431,8 @@ let snapshotTakenAt: string | null = null;
 let snapshotTakenOnDate: string | null = null;
 let snapshotReason: string | null = null;
 let snapshotDirty = false;
+// Byte-identical tail injections are skipped; a changed block is appended once.
+let lastInjectedMemoryBlock: string | null = null;
 function refreshMemorySnapshot(reason: string) {
 	memorySnapshot = buildMemoryContext("");
 	snapshotTakenAt = nowTimestamp();
@@ -1446,8 +1448,20 @@ function getSnapshotMode(): "stable" | "refresh" | "per-turn" {
 	return "stable";
 }
 
+/**
+ * Where the memory block is placed. "head" (default) appends it to the system
+ * prompt, which forces the whole prompt for the run: any change discards every
+ * cached token after it. "tail" sends it as a persistent message at the transcript
+ * end, where a changed block costs only its own tokens. Set PI_MEMORY_INJECTION=tail
+ * to get freshness (refresh/per-turn) without paying the full re-prefill.
+ */
+function getInjectionPlacement(): "head" | "tail" {
+	return (process.env.PI_MEMORY_INJECTION ?? "head").toLowerCase() === "tail" ? "tail" : "head";
+}
+
 /** Reset snapshot state (for testing). */
 export function _resetMemorySnapshot() {
+	lastInjectedMemoryBlock = null;
 	memorySnapshot = null;
 	snapshotTakenAt = null;
 	snapshotTakenOnDate = null;
@@ -1573,7 +1587,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// --- Inject memory context before every agent turn ---
-	pi.on("before_agent_start", async (event, _ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		const mode = getSnapshotMode();
 
 		let memoryContext: string;
@@ -1629,6 +1643,48 @@ export default function (pi: ExtensionAPI) {
 			memoryContext,
 		);
 
+		if (getInjectionPlacement() === "tail") {
+			// Pi stores this message at the transcript tail, so the prompt head stays
+			// byte-stable for prefix caches (llama.cpp / vLLM keep only the common token
+			// prefix): a memory change costs the block itself instead of the whole
+			// conversation. Dedupe keeps repeated turns from stacking copies.
+			const block = headerLines.join("\n").replace(/^\s+/, "");
+			if (block === lastInjectedMemoryBlock) return undefined;
+			// A resumed session starts with fresh module state, so the byte check above
+			// cannot see a block injected before the reload: every resumed turn would append
+			// another copy (~3.6k tokens for a 13 kB block). Pi documents this pattern for
+			// extensions - scan the session entries for your customType and reconstruct state
+			// (see CustomEntry in core/session-manager.d.ts) - so check the active branch too.
+			type InjectedEntry = { type?: string; customType?: string; content?: unknown };
+			const entryText = (content: unknown): string => {
+				if (typeof content === "string") return content;
+				if (!Array.isArray(content)) return String(content ?? "");
+				let text = "";
+				for (const part of content) {
+					if (typeof part === "string") text += part;
+					else if (part && typeof part === "object") text += (part as { text?: string }).text ?? "";
+				}
+				return text;
+			};
+			const branch =
+				(
+					ctx as {
+						sessionManager?: { getBranch?: () => InjectedEntry[] };
+					}
+				).sessionManager?.getBranch?.() ?? [];
+			for (const entry of branch) {
+				if (entry.type !== "custom_message" || entry.customType !== "memory-context") continue;
+				if (entryText(entry.content) === block) {
+					lastInjectedMemoryBlock = block;
+					return undefined;
+				}
+			}
+			lastInjectedMemoryBlock = block;
+			return {
+				message: { customType: "memory-context", content: block, display: false },
+			};
+		}
+
 		return {
 			systemPrompt: event.systemPrompt + headerLines.join("\n"),
 		};
@@ -1636,6 +1692,8 @@ export default function (pi: ExtensionAPI) {
 
 	// --- Pre-compaction: auto-capture session handoff ---
 	pi.on("session_before_compact", async (_event, ctx) => {
+		// The summary replaces the transcript, so any earlier tail injection is gone.
+		lastInjectedMemoryBlock = null;
 		ensureDirs();
 		const sid = shortSessionId(ctx.sessionManager.getSessionId());
 		const ts = nowTimestamp();

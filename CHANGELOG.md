@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `PI_MEMORY_INJECTION=tail` places the memory block at the end of the
+  transcript instead of in the system prompt, so refreshing it costs only the block itself instead of
+  voiding the whole cached prefix. Default remains `head`.
+- Tail-mode dedupe also scans the session's own entries, so resuming a session (`pi -c`,
+  `--resume`) does not append a second copy of a block that is already in context.
+
 ## [0.4.2] — 2026-08-10
 
 ### Added
