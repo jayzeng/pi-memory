@@ -145,7 +145,24 @@ When `PI_MEMORY_SNAPSHOT=per-turn` is set and qmd is available, the extension au
 
 The search has a 3-second timeout and fails silently. In the default `stable` mode, the model gets the same capability by calling `memory_search` on demand.
 
-### Tags and links
+### Injection placement (`PI_MEMORY_INJECTION`)
+
+`head` (default) appends the memory block to the system prompt. Pi treats a forced
+prompt as part of the cached prefix, so any change to it discards every token after
+it — on prefix-only engines (llama.cpp `get_common_prefix`, vLLM's rolling prefix
+cache) one changed byte at ~13k tokens voided ~93k tokens: 133.6 s re-prefill at
+782.8 tok/s, measured on a 27 B ternary-quantized model.
+
+`tail` sends the block as a persistent message at the end of the transcript instead.
+Appends are free for prefix caches, so a changed block costs only its own tokens —
+which makes `PI_MEMORY_SNAPSHOT=refresh` / `per-turn` affordable rather than a
+cache-busting trade-off. Two measurements of the same mechanism, both on pi 0.4.x:
+with the block in the head of a ~17k-character prompt a memory-change turn re-prefilled
+11 214 tokens and kept none, versus 256 re-prefilled and 10 904 kept with `tail`; on current
+`main` (head ~9.8k characters) the same pair is 5314 versus 261 — smaller absolute numbers only
+because less text sits in front of the block. Tail blocks are deduped by exact bytes and re-armed
+after compaction, when the summary replaces the transcript.
+
 
 Use `#tags` and `[[wiki-links]]` in memory content to improve searchability:
 
@@ -189,6 +206,7 @@ This ensures in-progress context survives compaction and is visible in the next 
 |----------|--------|---------|-------------|
 | `PI_MEMORY_DIR` | path | `~/.pi/agent/memory` | Override the memory storage directory |
 | `PI_MEMORY_SNAPSHOT` | `stable`, `refresh`, `per-turn` | `stable` | `stable` snapshots once at session start and never re-renders it (deletions append a correction); `refresh` also re-renders on long-term writes and day rollover; `per-turn` rebuilds every turn (legacy behavior) |
+| `PI_MEMORY_INJECTION` | `head`, `tail` | `head` | `head` keeps the block in the system prompt (any change voids the rest of the prefix cache); `tail` appends it to the transcript so a change costs only the block |
 | `PI_MEMORY_QMD_UPDATE` | `background`, `manual`, `off` | `background` | Controls automatic `qmd update` + `qmd embed` after writes |
 | `PI_MEMORY_QMD_SEARCH_TIMEOUT_MS` | positive integer (milliseconds) | `60000` | Sets the timeout for explicit `memory_search` qmd queries |
 | `PI_MEMORY_EMBED_PROBE_TIMEOUT_MS` | positive integer (milliseconds) | `15000` | Sets the timeout for the `memory_status` embeddings readiness probe. Raise it on slower machines if the probe reports `unknown` |

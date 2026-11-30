@@ -1431,6 +1431,8 @@ let snapshotTakenAt: string | null = null;
 let snapshotTakenOnDate: string | null = null;
 let snapshotReason: string | null = null;
 let snapshotDirty = false;
+// Byte-identical tail injections are skipped; a changed block is appended once.
+let lastInjectedMemoryBlock: string | null = null;
 function refreshMemorySnapshot(reason: string) {
 	memorySnapshot = buildMemoryContext("");
 	snapshotTakenAt = nowTimestamp();
@@ -1446,8 +1448,20 @@ function getSnapshotMode(): "stable" | "refresh" | "per-turn" {
 	return "stable";
 }
 
+/**
+ * Where the memory block is placed. "head" (default) appends it to the system
+ * prompt, which forces the whole prompt for the run: any change discards every
+ * cached token after it. "tail" sends it as a persistent message at the transcript
+ * end, where a changed block costs only its own tokens. Set PI_MEMORY_INJECTION=tail
+ * to get freshness (refresh/per-turn) without paying the full re-prefill.
+ */
+function getInjectionPlacement(): "head" | "tail" {
+	return (process.env.PI_MEMORY_INJECTION ?? "head").toLowerCase() === "tail" ? "tail" : "head";
+}
+
 /** Reset snapshot state (for testing). */
 export function _resetMemorySnapshot() {
+	lastInjectedMemoryBlock = null;
 	memorySnapshot = null;
 	snapshotTakenAt = null;
 	snapshotTakenOnDate = null;
@@ -1629,6 +1643,19 @@ export default function (pi: ExtensionAPI) {
 			memoryContext,
 		);
 
+		if (getInjectionPlacement() === "tail") {
+			// Pi stores this message at the transcript tail, so the prompt head stays
+			// byte-stable for prefix caches (llama.cpp / vLLM keep only the common token
+			// prefix): a memory change costs the block itself instead of the whole
+			// conversation. Dedupe keeps repeated turns from stacking copies.
+			const block = headerLines.join("\n").replace(/^\s+/, "");
+			if (block === lastInjectedMemoryBlock) return undefined;
+			lastInjectedMemoryBlock = block;
+			return {
+				message: { customType: "memory-context", content: block, display: false },
+			};
+		}
+
 		return {
 			systemPrompt: event.systemPrompt + headerLines.join("\n"),
 		};
@@ -1636,6 +1663,8 @@ export default function (pi: ExtensionAPI) {
 
 	// --- Pre-compaction: auto-capture session handoff ---
 	pi.on("session_before_compact", async (_event, ctx) => {
+		// The summary replaces the transcript, so any earlier tail injection is gone.
+		lastInjectedMemoryBlock = null;
 		ensureDirs();
 		const sid = shortSessionId(ctx.sessionManager.getSessionId());
 		const ts = nowTimestamp();

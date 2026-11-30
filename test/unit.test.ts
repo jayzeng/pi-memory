@@ -1913,6 +1913,45 @@ describe("KV cache stability: memory snapshot", () => {
 		expect(result2.systemPrompt).not.toContain("Brand new daily log");
 	});
 
+	test("PI_MEMORY_INJECTION=tail keeps the prompt untouched and appends the block as a message", async () => {
+		process.env.PI_MEMORY_INJECTION = "tail";
+		_resetMemorySnapshot();
+		fs.writeFileSync(path.join(tmpDir, "MEMORY.md"), "Tail mode long-term content", "utf-8");
+
+		const result1 = await hooks.before_agent_start({ systemPrompt: "base prompt" }, {});
+		// Tail mode returns no systemPrompt at all, so Pi keeps the prompt it already
+		// has byte-for-byte — that is what keeps the prefix cache alive.
+		expect(result1.systemPrompt).toBeUndefined();
+		const injected = (result1 as { message?: { content?: string } }).message?.content ?? "";
+		expect(injected).toContain("## Memory");
+		expect(injected).toContain("Tail mode long-term content");
+
+		// Byte-identical block on the next turn: deduped, so copies never stack up.
+		const result2 = await hooks.before_agent_start({ systemPrompt: "base prompt" }, {});
+		expect(result2).toBeUndefined();
+
+		delete process.env.PI_MEMORY_INJECTION;
+	});
+
+	test("tail injection is re-armed after compaction replaces the transcript", async () => {
+		process.env.PI_MEMORY_INJECTION = "tail";
+		_resetMemorySnapshot();
+		fs.writeFileSync(path.join(tmpDir, "MEMORY.md"), "Re-arm long-term content", "utf-8");
+
+		const result1 = await hooks.before_agent_start({ systemPrompt: "base" }, {});
+		const first = (result1 as { message?: { content?: string } }).message?.content ?? "";
+		expect(first).toContain("Re-arm long-term content");
+		expect(await hooks.before_agent_start({ systemPrompt: "base" }, {})).toBeUndefined();
+
+		await hooks.session_before_compact({}, createMockCtx());
+
+		const result3 = await hooks.before_agent_start({ systemPrompt: "base" }, {});
+		const second = (result3 as { message?: { content?: string } }).message?.content ?? "";
+		expect(second).toContain("Re-arm long-term content");
+
+		delete process.env.PI_MEMORY_INJECTION;
+	});
+
 	test("session_before_compact refreshes snapshot even when no handoff is written", async () => {
 		// Snapshot captures an open scratchpad item plus some long-term content
 		// so the post-refresh snapshot is still non-empty (and we get a result).
