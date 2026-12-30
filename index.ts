@@ -621,7 +621,40 @@ const SCRATCHPAD_ITEM_REGEX = /^- \[([ xX])\] (.+)$/;
 const SCRATCHPAD_META_COMMENT_REGEX = /^<!-- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[[^\]\r\n]+\] -->$/;
 const MEMORY_ENTRY_META_COMMENT_REGEX =
 	/^<!-- (?:(?:last updated: )?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}|HANDOFF \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[[^\]\r\n]+\] -->$/;
+const HANDOFF_META_COMMENT_REGEX = /^<!-- HANDOFF \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[[^\]\r\n]+\] -->$/;
 const RECOVERY_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * The lines of a daily log outside its Session Handoff blocks, and without entry markers. A handoff
+ * block runs from its marker to the next entry marker, so the handoff itself quotes the tail without
+ * markers. A tail that still held earlier handoffs would copy them into every later one.
+ */
+export function withoutHandoffs(content: string): string[] {
+	const out: string[] = [];
+	let inHandoff = false;
+	for (const line of content.split("\n")) {
+		if (MEMORY_ENTRY_META_COMMENT_REGEX.test(line)) {
+			inHandoff = HANDOFF_META_COMMENT_REGEX.test(line);
+			continue;
+		}
+		if (!inHandoff) out.push(line);
+	}
+	return out;
+}
+
+/** The text of the last Session Handoff block in a daily log, without its marker; null when there is none. */
+export function lastHandoffBody(content: string): string | null {
+	const lines = content.split("\n");
+	let start = -1;
+	for (let i = lines.length - 1; i >= 0 && start < 0; i--)
+		if (HANDOFF_META_COMMENT_REGEX.test(lines[i] ?? "")) start = i;
+	if (start < 0) return null;
+	const end = lines.findIndex((line, i) => i > start && MEMORY_ENTRY_META_COMMENT_REGEX.test(line));
+	return lines
+		.slice(start + 1, end < 0 ? undefined : end)
+		.join("\n")
+		.trim();
+}
 
 type MemoryTarget = "long_term" | "daily";
 
@@ -1653,12 +1686,11 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		// Capture last few lines from today's daily log
-		const todayContent = readFileSafe(dailyPath(todayStr()));
-		if (todayContent?.trim()) {
-			const lines = todayContent.trim().split("\n");
-			const tail = lines.slice(-15).join("\n");
-			parts.push(`**Recent daily log context:**\n${tail}`);
+		// Capture last few lines from today's daily log, leaving out earlier handoffs.
+		const todayContent = readFileSafe(dailyPath(todayStr())) ?? "";
+		const tail = withoutHandoffs(todayContent).join("\n").trim();
+		if (tail) {
+			parts.push(`**Recent daily log context:**\n${tail.split("\n").slice(-15).join("\n")}`);
 		}
 
 		// Intentional cache boundary: compaction drops tool history, so the
@@ -1669,10 +1701,12 @@ export default function (pi: ExtensionAPI) {
 		try {
 			if (parts.length === 0) return;
 
-			const handoff = [`<!-- HANDOFF ${ts} [${sid}] -->`, "## Session Handoff", ...parts].join("\n");
-
+			const body = ["## Session Handoff", ...parts].join("\n");
 			const filePath = dailyPath(todayStr());
 			const existing = readFileSafe(filePath) ?? "";
+			// Nothing new since the last handoff: another copy would only add noise to the log and the index.
+			if (lastHandoffBody(existing) === body.trim()) return;
+			const handoff = `<!-- HANDOFF ${ts} [${sid}] -->\n${body}`;
 			const separator = existing.trim() ? "\n\n" : "";
 			fs.writeFileSync(filePath, existing + separator + handoff, "utf-8");
 			await ensureQmdAvailableForUpdate();
