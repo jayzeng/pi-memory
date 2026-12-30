@@ -1842,6 +1842,35 @@ describe("lifecycle hooks", () => {
 		expect(content).toContain("Follow up");
 	});
 
+	test("session_before_compact does not copy earlier handoffs or repeat an unchanged one", async () => {
+		fs.writeFileSync(dailyPath(todayStr()), "<!-- 2026-01-01 09:00:00 [abc] -->\nfirst note", "utf-8");
+		for (let i = 0; i < 3; i++) await hooks.session_before_compact({}, createMockCtx());
+		let content = fs.readFileSync(dailyPath(todayStr()), "utf-8");
+		expect(content.match(/## Session Handoff/g)?.length).toBe(1);
+		expect(content.match(/first note/g)?.length).toBe(2);
+
+		fs.writeFileSync(dailyPath(todayStr()), `${content}\n\n<!-- 2026-01-01 10:00:00 [abc] -->\nsecond note`, "utf-8");
+		await hooks.session_before_compact({}, createMockCtx());
+		content = fs.readFileSync(dailyPath(todayStr()), "utf-8");
+		const latest = content.slice(content.lastIndexOf("## Session Handoff"));
+		expect(content.match(/## Session Handoff/g)?.length).toBe(2);
+		expect(latest).toContain("second note");
+		expect(latest).toContain("first note");
+		expect(latest.match(/first note/g)?.length).toBe(1);
+		expect(latest).not.toContain("<!--", latest.indexOf("Recent daily log context"));
+	});
+
+	test("session_before_compact skips the daily tail when the log holds only handoffs", async () => {
+		fs.writeFileSync(
+			dailyPath(todayStr()),
+			"<!-- HANDOFF 2026-01-01 09:00:00 [abc] -->\n## Session Handoff\n**Recent daily log context:**\nold",
+			"utf-8",
+		);
+		await hooks.session_before_compact({}, createMockCtx());
+		const content = fs.readFileSync(dailyPath(todayStr()), "utf-8");
+		expect(content.match(/## Session Handoff/g)?.length).toBe(1);
+	});
+
 	test("session_before_compact does not notify when no memory", async () => {
 		const ctx = createMockCtx();
 		await hooks.session_before_compact({}, ctx);

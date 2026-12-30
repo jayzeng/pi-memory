@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The compaction handoff no longer copies earlier handoffs. It quoted the last 15 lines of the
+  day's log, so once those lines were a handoff every later compaction appended an identical
+  copy (32 copies in one day, filling the 3 KB of the log that session start injects and the qmd
+  index). The quoted tail now leaves out Session Handoff blocks and entry markers, and a handoff
+  that matches the previous one is not written.
+
 ## [0.4.2] — 2026-08-10
 
 ### Added
